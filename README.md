@@ -80,4 +80,4 @@ src/
 
 ## Auteur
 
-Ismail Hbilou – IMT Atlantique
+Ismail Hbilou
