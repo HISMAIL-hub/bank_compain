@@ -1,7 +1,6 @@
 from pathlib import Path
 import io
 
-import altair as alt
 import joblib
 import numpy as np
 import pandas as pd
@@ -9,11 +8,12 @@ import streamlit as st
 from openpyxl import Workbook
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from bank_compaign.transformers import EducationImputer, prepare  # noqa: F401 (requis pour charger le modèle)
+from bank_compaign.transformers import EducationImputer, prepare  # noqa: F401
 
-st.set_page_config(page_title="Ciblage campagne dépôt", page_icon="📞", layout="wide")
+st.set_page_config(page_title="Objectif de collecte DAT", page_icon="📞", layout="wide")
 
 MODEL_PATH = Path(__file__).parent / "model.joblib"
+TAUX_DAT = 0.105
 
 REQUIRED = ["age", "job", "marital", "education", "default", "balance",
             "housing", "loan", "contact", "pdays", "previous", "poutcome"]
@@ -30,7 +30,6 @@ VALID = {
 RANGES = {"age": (18, 100), "balance": (-10000, 200000),
           "pdays": (-1, 1000), "previous": (0, 100)}
 HEADERS = ["client_id"] + REQUIRED
-WHAT_IF = ["contact", "poutcome", "housing", "loan", "marital", "education", "default"]
 
 
 @st.cache_resource
@@ -44,14 +43,14 @@ def score(raw, model, cols):
 
 
 def predict(raw, model, cols):
-    return model.predict(prepare(raw[REQUIRED], cols))
+    return model.predict(prepare(raw[REQUIRED], cols)).astype(bool)
 
 
 def validate(raw):
-    errors = []
     missing = [c for c in REQUIRED if c not in raw.columns]
     if missing:
         return [f"Colonnes manquantes : {missing}"]
+    errors = []
     for c, ok in VALID.items():
         bad = raw.loc[~raw[c].isin(ok) & raw[c].notna(), c].unique()
         if len(bad):
@@ -88,32 +87,42 @@ def to_excel(df):
     return buf.getvalue()
 
 
+def plan_campagne(scored, objectif, cout_appel, tri):
+    """Souscripteurs prédits, classés ; garde les premiers jusqu'à atteindre l'objectif net."""
+    cand = scored[scored["souscrit"]].copy()
+    cand["collecte_attendue"] = TAUX_DAT * cand["balance"].clip(lower=0)
+    cle = "collecte_attendue" if tri == "collecte" else "probabilite"
+    cand = cand.sort_values(cle, ascending=False).reset_index(drop=True)
+    cand["rang"] = np.arange(1, len(cand) + 1)
+    cand["collecte_cumulee"] = cand["collecte_attendue"].cumsum()
+    cand["cout_cumule"] = cand["rang"] * cout_appel
+    cand["net_cumule"] = cand["collecte_cumulee"] - cand["cout_cumule"]
+    atteint = cand.index[cand["net_cumule"] >= objectif]
+    k = int(atteint[0]) + 1 if len(atteint) else None
+    return cand, k
+
+
 try:
     model, cols = load_bundle()
-except Exception as exc:  # modèle absent ou incompatible
+except Exception as exc:
     st.error(f"Impossible de charger le modèle ({MODEL_PATH.name}) : {exc}")
     st.stop()
 
-# ---------- Barre latérale : budget et hypothèses ----------
 with st.sidebar:
-    st.header("Campagne")
-    budget = st.number_input("Budget d'appels", 1, 100000, 1000, step=100)
-    st.subheader("Hypothèses économiques")
-    st.caption("Valeurs d'exemple à remplacer par les vraies données de la banque.")
-    cost_call = st.number_input("Coût d'un appel (€)", 0.0, 1000.0, 5.0, step=0.5)
-    gain_deposit = st.number_input("Gain par dépôt souscrit (€)", 0.0, 100000.0, 100.0, step=10.0)
+    st.header("Paramètres de campagne")
+    objectif = st.number_input("Objectif de collecte net (€)", 0.0, 1e9, 100000.0, step=5000.0,
+                               help="Argent déposé − coûts de campagne")
+    cout_appel = st.number_input("Coût unitaire d'un appel (€)", 0.0, 1000.0, 5.0, step=0.5)
+    st.caption(f"Taux de placement en DAT : {TAUX_DAT:.1%} du solde du client.")
+    par_proba = st.checkbox("Classer par probabilité (au lieu de la collecte attendue)")
 
-st.title("📞 Ciblage de la campagne de dépôt à terme")
-st.caption("Les clients sont classés par probabilité de souscription. Parmi les clients du budget d'appels, "
-           "on garde ceux que le modèle prédit souscripteurs.")
+st.title("📞 Objectif de collecte DAT")
+tab_file, tab_one = st.tabs(["Table de clients", "Client unique"])
 
-tab_file, tab_one, tab_model = st.tabs(["Fichier clients", "Client unique", "À propos du modèle"])
-
-# ---------- Onglet 1 : fichier ----------
 with tab_file:
     c_a, c_b = st.columns([1, 2])
     c_a.download_button("Télécharger le modèle Excel", make_template(), "modele_clients.xlsx")
-    file = c_b.file_uploader("Charger le fichier rempli", type="xlsx")
+    file = c_b.file_uploader("Charger la table des clients", type="xlsx")
 
     if file:
         raw = pd.read_excel(file)
@@ -123,58 +132,41 @@ with tab_file:
                 st.error(e)
             st.stop()
 
-        out = raw.copy()
-        out["probabilite"] = score(out, model, cols)
-        out["souscrit"] = predict(raw, model, cols).astype(bool)
-        out = out.sort_values("probabilite", ascending=False).reset_index(drop=True)
-        out.insert(0, "rang", np.arange(1, len(out) + 1))
+        scored = raw.copy()
+        scored["probabilite"] = score(raw, model, cols)
+        scored["souscrit"] = predict(raw, model, cols)
 
-        k = int(min(budget, len(out)))
-        cum_pred = out["souscrit"].cumsum()
-        n_sub_k = int(cum_pred.iloc[k - 1])
-        random_k = float(out["souscrit"].mean() * k)
-        profit = cum_pred * gain_deposit - out["rang"] * cost_call
-        k_opt = int(profit.idxmax()) + 1
+        st.subheader(f"1. Clients estimés souscripteurs ({int(scored['souscrit'].sum())} sur {len(scored)})")
+        souscripteurs = scored[scored["souscrit"]].drop(columns=["souscrit"])
+        st.dataframe(souscripteurs, use_container_width=True, hide_index=True)
+        st.download_button("Télécharger les souscripteurs estimés", to_excel(souscripteurs),
+                           "souscripteurs_estimes.xlsx")
 
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Clients scorés", f"{len(out):,}".replace(",", " "))
-        m2.metric(f"Souscripteurs prédits ({k} appels)", f"{n_sub_k:,}".replace(",", " "),
-                  f"{n_sub_k - random_k:+.0f} vs hasard")
-        m3.metric("Taux parmi les appelés", f"{n_sub_k / k:.1%}")
-        m4.metric("Gain net attendu", f"{profit.iloc[k - 1]:,.0f} €".replace(",", " "))
-        st.info(f"Avec ces hypothèses économiques, le nombre d'appels qui maximise le gain net est "
-                f"d'environ **{k_opt}**. Ces estimations s'appuient sur les prédictions du modèle.")
+        cand, k = plan_campagne(scored, objectif, cout_appel, "proba" if par_proba else "collecte")
+        st.subheader("2. Clients à appeler pour atteindre l'objectif")
+        if cand.empty:
+            st.warning("Aucun client n'est estimé souscripteur.")
+        else:
+            max_net = float(cand["net_cumule"].max())
+            if k is None:
+                st.error(f"Objectif inatteignable avec cette table : le net maximal est de "
+                         f"{max_net:,.0f} €. Tous les souscripteurs estimés sont affichés.".replace(",", " "))
+                k_show = int(cand["net_cumule"].idxmax()) + 1
+            else:
+                k_show = k
+            appeles = cand.head(k_show)
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Clients à appeler", k_show)
+            m2.metric("Collecte attendue", f"{appeles['collecte_attendue'].sum():,.0f} €".replace(",", " "))
+            m3.metric("Coût de campagne", f"{k_show * cout_appel:,.0f} €".replace(",", " "))
+            m4.metric("Net (objectif : {:,.0f} €)".format(objectif).replace(",", " "),
+                      f"{appeles['net_cumule'].iloc[-1]:,.0f} €".replace(",", " "))
+            a_appeler = appeles.drop(columns=["souscrit", "collecte_cumulee", "cout_cumule", "net_cumule"],
+                                     errors="ignore")
+            st.dataframe(a_appeler, use_container_width=True, hide_index=True)
+            st.download_button("Télécharger les clients à appeler", to_excel(a_appeler),
+                               "clients_a_appeler.xlsx")
 
-        left, right = st.columns(2)
-        curve = pd.DataFrame({
-            "rang": out["rang"],
-            "Modèle": cum_pred,
-            "Hasard": out["rang"] * out["souscrit"].mean(),
-        }).melt("rang", var_name="stratégie", value_name="souscripteurs prédits")
-        chart = alt.Chart(curve).mark_line().encode(
-            x=alt.X("rang:Q", title="Clients appelés"),
-            y=alt.Y("souscripteurs prédits:Q", title="Souscripteurs prédits"),
-            color="stratégie:N")
-        rule = alt.Chart(pd.DataFrame({"rang": [k]})).mark_rule(strokeDash=[4, 4]).encode(x="rang:Q")
-        left.subheader("Gain cumulé")
-        left.altair_chart(chart + rule, use_container_width=True)
-
-        hist = alt.Chart(out).mark_bar().encode(
-            x=alt.X("probabilite:Q", bin=alt.Bin(maxbins=20), title="Probabilité"),
-            y=alt.Y("count():Q", title="Clients"))
-        right.subheader("Répartition des probabilités")
-        right.altair_chart(hist, use_container_width=True)
-
-        top_k = out.head(k)
-        shown = top_k[top_k["souscrit"]].drop(columns=["probabilite", "souscrit"]).reset_index(drop=True)
-        st.subheader(f"Clients qui vont souscrire parmi les {k} appelés ({len(shown)})")
-        job_sel = st.multiselect("Métiers", sorted(shown["job"].unique()) if len(shown) else [])
-        view = shown[shown["job"].isin(job_sel)] if job_sel else shown
-        st.dataframe(view, use_container_width=True, hide_index=True)
-        st.download_button(f"Télécharger les clients qui vont souscrire ({len(shown)})",
-                           to_excel(shown), "clients_souscripteurs.xlsx")
-
-# ---------- Onglet 2 : client unique ----------
 with tab_one:
     with st.form("client"):
         c1, c2, c3 = st.columns(3)
@@ -193,53 +185,15 @@ with tab_one:
         go = st.form_submit_button("Calculer")
 
     if go:
-        client = {"age": age, "job": job, "marital": marital,
-                  "education": None if education == "(inconnue)" else education,
-                  "default": default, "balance": balance, "housing": housing,
-                  "loan": loan, "contact": contact, "pdays": pdays,
-                  "previous": previous, "poutcome": poutcome}
-        p = float(score(pd.DataFrame([client]), model, cols)[0])
-        r1, r2 = st.columns([1, 2])
+        client = pd.DataFrame([{
+            "age": age, "job": job, "marital": marital,
+            "education": None if education == "(inconnue)" else education,
+            "default": default, "balance": balance, "housing": housing, "loan": loan,
+            "contact": contact, "pdays": pdays, "previous": previous, "poutcome": poutcome}])
+        p = float(score(client, model, cols)[0])
+        souscrit = bool(predict(client, model, cols)[0])
+        r1, r2, r3 = st.columns(3)
         r1.metric("Probabilité de souscription", f"{p:.1%}")
-        r1.progress(min(max(p, 0.0), 1.0))
-
-        rows = []
-        for var in WHAT_IF:
-            for opt in VALID[var]:
-                if opt == client[var]:
-                    continue
-                alt_client = {**client, var: opt}
-                p_alt = float(score(pd.DataFrame([alt_client]), model, cols)[0])
-                rows.append({"variable": var, "si la valeur était": opt,
-                             "probabilité": p_alt, "écart": p_alt - p})
-        wi = pd.DataFrame(rows)
-        wi = wi.reindex(wi["écart"].abs().sort_values(ascending=False).index).head(8)
-        r2.subheader("Et si une caractéristique changeait ?")
-        r2.dataframe(
-            wi.assign(probabilité=(wi["probabilité"] * 100).round(1),
-                      écart=(wi["écart"] * 100).round(1)).rename(
-                columns={"probabilité": "probabilité (%)", "écart": "écart (points)"}),
-            hide_index=True, use_container_width=True)
-        r2.caption("Chaque ligne modifie une seule caractéristique et laisse les autres inchangées. "
-                   "Ce sont des corrélations observées, pas des effets causaux.")
-
-# ---------- Onglet 3 : modèle ----------
-with tab_model:
-    st.subheader("Variables utilisées par le modèle")
-    st.write(f"{len(cols)} colonnes après préparation :")
-    st.code(", ".join(cols))
-    st.subheader("Variables exclues")
-    st.markdown(
-        "- `duration` : connue seulement après l'appel.\n"
-        "- `campaign` : compte aussi l'appel en cours.\n"
-        "- `day`, `month` : non retenues.")
-    for forbidden in ("duration", "campaign"):
-        if forbidden in cols:
-            st.warning(f"Le modèle chargé contient « {forbidden} » : fichier `model.joblib` obsolète, "
-                       "à régénérer avec `modeling.ipynb`.")
-    st.subheader("Limites")
-    st.markdown(
-        "- Les clients sont ordonnés par probabilité ; la prédiction oui/non est celle du modèle (`predict`) et n'est pas parfaite.\n"
-        "- Le jeu d'entraînement contient environ 47 % de souscripteurs, bien plus qu'une campagne réelle.\n"
-        "- Le tableau n'affiche que les clients prédits souscripteurs parmi les clients du budget d'appels.\n"
-        "- Les hypothèses économiques de la barre latérale sont des exemples.")
+        r2.metric("Estimation du modèle", "Souscrira" if souscrit else "Ne souscrira pas")
+        r3.metric("Collecte attendue si souscription", f"{TAUX_DAT * max(balance, 0):,.0f} €".replace(",", " "))
+        st.progress(min(max(p, 0.0), 1.0))
