@@ -2,7 +2,6 @@ from pathlib import Path
 import io
 
 import joblib
-import numpy as np
 import pandas as pd
 import streamlit as st
 from openpyxl import Workbook
@@ -44,10 +43,6 @@ def predict(raw, model, cols):
 
 def score(raw, model, cols):
     return model.predict_proba(prepare(raw[REQUIRED], cols))[:, 1]
-
-
-def segment(p, high, low):
-    return "Prioritaire" if p >= high else ("À considérer" if p >= low else "Faible")
 
 
 def validate(raw):
@@ -97,18 +92,18 @@ except Exception as exc:  # modèle absent ou incompatible
     st.error(f"Impossible de charger le modèle ({MODEL_PATH.name}) : {exc}")
     st.stop()
 
-# ---------- Barre latérale : hypothèses ----------
+# ---------- Barre latérale : campagne et hypothèses ----------
 with st.sidebar:
     st.header("Campagne")
-    st.caption("Valeurs d'exemple à remplacer par les vraies données de la banque.")
+    max_calls = st.number_input("Nombre maximal de clients à appeler", 1, 1000000, 1000, step=100,
+                                help="Limite l'appel aux clients qui ont la plus forte collecte "
+                                     "parmi ceux que le modèle prédit souscripteurs.")
+    st.caption("Valeur d'exemple à remplacer par la vraie donnée de la banque.")
     cost_call = st.number_input("Coût d'un appel (€)", 0.0, 1000.0, 5.0, step=0.5)
-    st.subheader("Segments (onglet client unique)")
-    high = st.slider("Seuil « Prioritaire »", 0.0, 1.0, 0.70, 0.05)
-    low = st.slider("Seuil « À considérer »", 0.0, 1.0, 0.40, 0.05)
 
 st.title("📞 Ciblage de la campagne de dépôt à terme")
-st.caption("Le modèle indique quels clients vont souscrire. Ces clients sont appelés et la collecte "
-           "attendue est comparée à l'objectif fixé.")
+st.caption("Le modèle indique quels clients vont souscrire. Ces clients sont appelés (dans la limite "
+           "fixée) et la collecte attendue est comparée à l'objectif.")
 
 tab_file, tab_one, tab_model = st.tabs(["Fichier clients", "Client unique", "À propos du modèle"])
 
@@ -134,9 +129,11 @@ with tab_file:
             st.stop()
 
         will_subscribe = predict(raw, model, cols).astype(bool)
-        called = raw[will_subscribe].copy()
-        called["collecte"] = placement_rate * called["balance"].clip(lower=0)
-        called = called.sort_values("collecte", ascending=False).reset_index(drop=True)
+        predicted = raw[will_subscribe].copy()
+        predicted["collecte"] = placement_rate * predicted["balance"].clip(lower=0)
+        predicted = predicted.sort_values("collecte", ascending=False).reset_index(drop=True)
+        n_predicted = len(predicted)
+        called = predicted.head(int(max_calls))
 
         n_called = len(called)
         collect = float(called["collecte"].sum())
@@ -147,7 +144,7 @@ with tab_file:
         m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("Clients analysés", f"{len(raw):,}".replace(",", " "))
         m2.metric("Clients à appeler", f"{n_called:,}".replace(",", " "),
-                  f"{n_called / len(raw):.1%} des clients")
+                  f"sur {n_predicted:,} prédits souscripteurs".replace(",", " "), delta_color="off")
         m3.metric("Collecte", fmt(collect))
         m4.metric("Coût de campagne", fmt(cost))
         m5.metric("Profit", fmt(profit),
@@ -161,6 +158,9 @@ with tab_file:
         else:
             st.warning(f"Objectif non atteint : profit estimé {fmt(profit)} "
                        f"pour un objectif de {fmt(objective)} (manque {fmt(objective - profit)}).")
+        if n_predicted > n_called:
+            st.info(f"{n_predicted - n_called} client(s) prédits souscripteurs ne sont pas appelés "
+                    "à cause de la limite fixée dans la barre latérale.")
 
         st.subheader("Clients à appeler")
         job_sel = st.multiselect("Métiers", sorted(called["job"].unique()) if n_called else [])
@@ -198,7 +198,6 @@ with tab_one:
         r1, r2 = st.columns([1, 2])
         r1.metric("Prédiction du modèle", "Va souscrire" if will_subscribe_one else "Ne va pas souscrire")
         r1.metric("Probabilité de souscription", f"{p:.1%}")
-        r1.markdown(f"Segment : **{segment(p, high, low)}**")
         r1.progress(min(max(p, 0.0), 1.0))
 
         rows = []
@@ -241,6 +240,8 @@ with tab_model:
         "appelés ne souscriront pas et certains souscripteurs ne seront pas détectés.\n"
         "- Le jeu d'entraînement contient environ 47 % de souscripteurs, bien plus qu'une campagne réelle : "
         "le nombre de clients à appeler peut être surestimé.\n"
-        "- Collecte = part du solde placée en DAT × solde des clients prédits souscripteurs "
+        "- Collecte = part du solde placée en DAT × solde des clients prédits souscripteurs appelés "
         "(solde négatif compté à 0).\n"
+        "- Si la limite d'appels est inférieure au nombre de souscripteurs prédits, on appelle ceux "
+        "qui ont la plus forte collecte.\n"
         "- Le coût d'appel et l'objectif sont des exemples.")
