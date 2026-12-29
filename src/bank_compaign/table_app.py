@@ -1,7 +1,9 @@
 from pathlib import Path
 import io
 
+import altair as alt
 import joblib
+import numpy as np
 import pandas as pd
 import streamlit as st
 from openpyxl import Workbook
@@ -37,12 +39,12 @@ def load_bundle():
     return bundle["model"], bundle["cols"]
 
 
-def predict(raw, model, cols):
-    return model.predict(prepare(raw[REQUIRED], cols))
-
-
 def score(raw, model, cols):
     return model.predict_proba(prepare(raw[REQUIRED], cols))[:, 1]
+
+
+def segment(p, high, low):
+    return "Prioritaire" if p >= high else ("À considérer" if p >= low else "Faible")
 
 
 def validate(raw):
@@ -92,18 +94,21 @@ except Exception as exc:  # modèle absent ou incompatible
     st.error(f"Impossible de charger le modèle ({MODEL_PATH.name}) : {exc}")
     st.stop()
 
-# ---------- Barre latérale : campagne et hypothèses ----------
+# ---------- Barre latérale : budget et hypothèses ----------
 with st.sidebar:
     st.header("Campagne")
-    max_calls = st.number_input("Nombre maximal de clients à appeler", 1, 1000000, 1000, step=100,
-                                help="Limite l'appel aux clients qui ont la plus forte collecte "
-                                     "parmi ceux que le modèle prédit souscripteurs.")
-    st.caption("Valeur d'exemple à remplacer par la vraie donnée de la banque.")
+    budget = st.number_input("Budget d'appels", 1, 100000, 1000, step=100)
+    st.subheader("Hypothèses économiques")
+    st.caption("Valeurs d'exemple à remplacer par les vraies données de la banque.")
     cost_call = st.number_input("Coût d'un appel (€)", 0.0, 1000.0, 5.0, step=0.5)
+    gain_deposit = st.number_input("Gain par dépôt souscrit (€)", 0.0, 100000.0, 100.0, step=10.0)
+    st.subheader("Segments")
+    high = st.slider("Seuil « Prioritaire »", 0.0, 1.0, 0.70, 0.05)
+    low = st.slider("Seuil « À considérer »", 0.0, 1.0, 0.40, 0.05)
 
 st.title("📞 Ciblage de la campagne de dépôt à terme")
-st.caption("Le modèle indique quels clients vont souscrire. Ces clients sont appelés (dans la limite "
-           "fixée) et la collecte attendue est comparée à l'objectif.")
+st.caption("Les clients sont classés par probabilité de souscription. Le classement est plus fiable "
+           "que le pourcentage affiché, dont la calibration n'est pas vérifiée.")
 
 tab_file, tab_one, tab_model = st.tabs(["Fichier clients", "Client unique", "À propos du modèle"])
 
@@ -113,13 +118,6 @@ with tab_file:
     c_a.download_button("Télécharger le modèle Excel", make_template(), "modele_clients.xlsx")
     file = c_b.file_uploader("Charger le fichier rempli", type="xlsx")
 
-    o1, o2 = st.columns(2)
-    objective = o1.number_input(
-        "Objectif de collecte nette (€)", 0.0, 1e9, 50000.0, step=1000.0,
-        help="Collecte attendue moins coût de campagne, à atteindre.")
-    placement_rate = o2.number_input(
-        "Part du solde placée en DAT (%)", 0.0, 100.0, 10.5, step=0.5) / 100
-
     if file:
         raw = pd.read_excel(file)
         errors = validate(raw)
@@ -128,46 +126,65 @@ with tab_file:
                 st.error(e)
             st.stop()
 
-        will_subscribe = predict(raw, model, cols).astype(bool)
-        predicted = raw[will_subscribe].copy()
-        predicted["collecte"] = placement_rate * predicted["balance"].clip(lower=0)
-        predicted = predicted.sort_values("collecte", ascending=False).reset_index(drop=True)
-        n_predicted = len(predicted)
-        called = predicted.head(int(max_calls))
+        out = raw.copy()
+        out["probabilite"] = score(out, model, cols)
+        out = out.sort_values("probabilite", ascending=False).reset_index(drop=True)
+        out.insert(0, "rang", np.arange(1, len(out) + 1))
+        out["segment"] = out["probabilite"].apply(lambda p: segment(p, high, low))
 
-        n_called = len(called)
-        collect = float(called["collecte"].sum())
-        cost = n_called * cost_call
-        profit = collect - cost
+        k = int(min(budget, len(out)))
+        out["a_appeler"] = out["rang"] <= k
+        cum = out["probabilite"].cumsum()
+        exp_k = float(cum.iloc[k - 1])
+        random_k = float(out["probabilite"].mean() * k)
+        profit = cum * gain_deposit - out["rang"] * cost_call
+        k_opt = int(profit.idxmax()) + 1
 
-        fmt = lambda x: f"{x:,.0f} €".replace(",", " ")
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Clients analysés", f"{len(raw):,}".replace(",", " "))
-        m2.metric("Clients à appeler", f"{n_called:,}".replace(",", " "),
-                  f"sur {n_predicted:,} prédits souscripteurs".replace(",", " "), delta_color="off")
-        m3.metric("Collecte", fmt(collect))
-        m4.metric("Coût de campagne", fmt(cost))
-        m5.metric("Profit", fmt(profit),
-                  f"{profit - objective:+,.0f} € vs objectif".replace(",", " "))
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Clients scorés", f"{len(out):,}".replace(",", " "))
+        m2.metric(f"Souscriptions attendues ({k} appels)", f"{exp_k:.0f}",
+                  f"{exp_k - random_k:+.0f} vs hasard")
+        m3.metric("Taux attendu parmi les appelés", f"{exp_k / k:.1%}")
+        m4.metric("Gain net attendu", f"{profit.iloc[k - 1]:,.0f} €".replace(",", " "))
+        st.info(f"Avec ces hypothèses économiques, le nombre d'appels qui maximise le gain net est "
+                f"d'environ **{k_opt}**. Ces estimations s'appuient sur les probabilités du modèle.")
 
-        if objective > 0:
-            st.progress(min(max(profit / objective, 0.0), 1.0))
-        if profit >= objective:
-            st.success(f"Objectif atteint : profit estimé {fmt(profit)} "
-                       f"pour un objectif de {fmt(objective)}.")
-        else:
-            st.warning(f"Objectif non atteint : profit estimé {fmt(profit)} "
-                       f"pour un objectif de {fmt(objective)} (manque {fmt(objective - profit)}).")
-        if n_predicted > n_called:
-            st.info(f"{n_predicted - n_called} client(s) prédits souscripteurs ne sont pas appelés "
-                    "à cause de la limite fixée dans la barre latérale.")
+        left, right = st.columns(2)
+        curve = pd.DataFrame({
+            "rang": out["rang"],
+            "Modèle": cum,
+            "Hasard": out["rang"] * out["probabilite"].mean(),
+        }).melt("rang", var_name="stratégie", value_name="souscriptions attendues")
+        chart = alt.Chart(curve).mark_line().encode(
+            x=alt.X("rang:Q", title="Clients appelés"),
+            y=alt.Y("souscriptions attendues:Q", title="Souscriptions attendues"),
+            color="stratégie:N")
+        rule = alt.Chart(pd.DataFrame({"rang": [k]})).mark_rule(strokeDash=[4, 4]).encode(x="rang:Q")
+        left.subheader("Gain cumulé")
+        left.altair_chart(chart + rule, use_container_width=True)
 
-        st.subheader("Clients à appeler")
-        job_sel = st.multiselect("Métiers", sorted(called["job"].unique()) if n_called else [])
-        view = called[called["job"].isin(job_sel)] if job_sel else called
-        st.dataframe(view, use_container_width=True, hide_index=True)
-        st.download_button(f"Télécharger la liste d'appels ({n_called})",
-                           to_excel(called), "liste_appels.xlsx")
+        hist = alt.Chart(out).mark_bar().encode(
+            x=alt.X("probabilite:Q", bin=alt.Bin(maxbins=20), title="Probabilité"),
+            y=alt.Y("count():Q", title="Clients"))
+        right.subheader("Répartition des probabilités")
+        right.altair_chart(hist, use_container_width=True)
+
+        st.subheader("Classement")
+        f1, f2 = st.columns(2)
+        seg_sel = f1.multiselect("Segments", ["Prioritaire", "À considérer", "Faible"],
+                                 default=["Prioritaire", "À considérer", "Faible"])
+        job_sel = f2.multiselect("Métiers", sorted(out["job"].unique()))
+        view = out[out["segment"].isin(seg_sel)]
+        if job_sel:
+            view = view[view["job"].isin(job_sel)]
+        st.dataframe(
+            view, use_container_width=True, hide_index=True,
+            column_config={"probabilite": st.column_config.ProgressColumn(
+                "probabilite", min_value=0.0, max_value=1.0, format="%.2f")})
+        d1, d2 = st.columns(2)
+        d1.download_button("Télécharger le classement complet", to_excel(out), "classement.xlsx")
+        d2.download_button(f"Télécharger la liste d'appels ({k})",
+                           to_excel(out[out["a_appeler"]]), "liste_appels.xlsx")
 
 # ---------- Onglet 2 : client unique ----------
 with tab_one:
@@ -194,10 +211,9 @@ with tab_one:
                   "loan": loan, "contact": contact, "pdays": pdays,
                   "previous": previous, "poutcome": poutcome}
         p = float(score(pd.DataFrame([client]), model, cols)[0])
-        will_subscribe_one = bool(predict(pd.DataFrame([client]), model, cols)[0])
         r1, r2 = st.columns([1, 2])
-        r1.metric("Prédiction du modèle", "Va souscrire" if will_subscribe_one else "Ne va pas souscrire")
         r1.metric("Probabilité de souscription", f"{p:.1%}")
+        r1.markdown(f"Segment : **{segment(p, high, low)}**")
         r1.progress(min(max(p, 0.0), 1.0))
 
         rows = []
@@ -236,12 +252,6 @@ with tab_model:
                        "à régénérer avec `modeling.ipynb`.")
     st.subheader("Limites")
     st.markdown(
-        "- La prédiction oui/non est celle du modèle (`predict`) ; elle n'est pas parfaite : certains clients "
-        "appelés ne souscriront pas et certains souscripteurs ne seront pas détectés.\n"
-        "- Le jeu d'entraînement contient environ 47 % de souscripteurs, bien plus qu'une campagne réelle : "
-        "le nombre de clients à appeler peut être surestimé.\n"
-        "- Collecte = part du solde placée en DAT × solde des clients prédits souscripteurs appelés "
-        "(solde négatif compté à 0).\n"
-        "- Si la limite d'appels est inférieure au nombre de souscripteurs prédits, on appelle ceux "
-        "qui ont la plus forte collecte.\n"
-        "- Le coût d'appel et l'objectif sont des exemples.")
+        "- Les probabilités ne sont pas vérifiées en calibration : le classement est plus fiable que le pourcentage.\n"
+        "- Le jeu d'entraînement contient environ 47 % de souscripteurs, bien plus qu'une campagne réelle.\n"
+        "- Les hypothèses économiques de la barre latérale sont des exemples.")
