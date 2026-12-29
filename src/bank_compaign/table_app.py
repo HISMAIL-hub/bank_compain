@@ -43,8 +43,8 @@ def score(raw, model, cols):
     return model.predict_proba(prepare(raw[REQUIRED], cols))[:, 1]
 
 
-def segment(p, high, low):
-    return "Prioritaire" if p >= high else ("À considérer" if p >= low else "Faible")
+def predict(raw, model, cols):
+    return model.predict(prepare(raw[REQUIRED], cols))
 
 
 def validate(raw):
@@ -102,9 +102,6 @@ with st.sidebar:
     st.caption("Valeurs d'exemple à remplacer par les vraies données de la banque.")
     cost_call = st.number_input("Coût d'un appel (€)", 0.0, 1000.0, 5.0, step=0.5)
     gain_deposit = st.number_input("Gain par dépôt souscrit (€)", 0.0, 100000.0, 100.0, step=10.0)
-    st.subheader("Segments")
-    high = st.slider("Seuil « Prioritaire »", 0.0, 1.0, 0.70, 0.05)
-    low = st.slider("Seuil « À considérer »", 0.0, 1.0, 0.40, 0.05)
 
 st.title("📞 Ciblage de la campagne de dépôt à terme")
 st.caption("Les clients sont classés par probabilité de souscription. Le classement est plus fiable "
@@ -128,12 +125,11 @@ with tab_file:
 
         out = raw.copy()
         out["probabilite"] = score(out, model, cols)
+        out["souscrit"] = predict(raw, model, cols).astype(bool)
         out = out.sort_values("probabilite", ascending=False).reset_index(drop=True)
         out.insert(0, "rang", np.arange(1, len(out) + 1))
-        out["segment"] = out["probabilite"].apply(lambda p: segment(p, high, low))
 
         k = int(min(budget, len(out)))
-        out["a_appeler"] = out["rang"] <= k
         cum = out["probabilite"].cumsum()
         exp_k = float(cum.iloc[k - 1])
         random_k = float(out["probabilite"].mean() * k)
@@ -169,22 +165,15 @@ with tab_file:
         right.subheader("Répartition des probabilités")
         right.altair_chart(hist, use_container_width=True)
 
-        st.subheader("Classement")
-        f1, f2 = st.columns(2)
-        seg_sel = f1.multiselect("Segments", ["Prioritaire", "À considérer", "Faible"],
-                                 default=["Prioritaire", "À considérer", "Faible"])
-        job_sel = f2.multiselect("Métiers", sorted(out["job"].unique()))
-        view = out[out["segment"].isin(seg_sel)]
-        if job_sel:
-            view = view[view["job"].isin(job_sel)]
-        st.dataframe(
-            view, use_container_width=True, hide_index=True,
-            column_config={"probabilite": st.column_config.ProgressColumn(
-                "probabilite", min_value=0.0, max_value=1.0, format="%.2f")})
+        shown = out[out["souscrit"]].drop(columns=["probabilite", "souscrit"]).reset_index(drop=True)
+        st.subheader(f"Clients qui vont souscrire ({len(shown)})")
+        job_sel = st.multiselect("Métiers", sorted(shown["job"].unique()) if len(shown) else [])
+        view = shown[shown["job"].isin(job_sel)] if job_sel else shown
+        st.dataframe(view, use_container_width=True, hide_index=True)
         d1, d2 = st.columns(2)
-        d1.download_button("Télécharger le classement complet", to_excel(out), "classement.xlsx")
-        d2.download_button(f"Télécharger la liste d'appels ({k})",
-                           to_excel(out[out["a_appeler"]]), "liste_appels.xlsx")
+        d1.download_button("Télécharger les clients qui vont souscrire", to_excel(shown), "clients_souscripteurs.xlsx")
+        d2.download_button(f"Télécharger la liste d'appels ({min(k, len(shown))})",
+                           to_excel(shown.head(k)), "liste_appels.xlsx")
 
 # ---------- Onglet 2 : client unique ----------
 with tab_one:
@@ -213,7 +202,6 @@ with tab_one:
         p = float(score(pd.DataFrame([client]), model, cols)[0])
         r1, r2 = st.columns([1, 2])
         r1.metric("Probabilité de souscription", f"{p:.1%}")
-        r1.markdown(f"Segment : **{segment(p, high, low)}**")
         r1.progress(min(max(p, 0.0), 1.0))
 
         rows = []
@@ -254,4 +242,5 @@ with tab_model:
     st.markdown(
         "- Les probabilités ne sont pas vérifiées en calibration : le classement est plus fiable que le pourcentage.\n"
         "- Le jeu d'entraînement contient environ 47 % de souscripteurs, bien plus qu'une campagne réelle.\n"
+        "- Le tableau n'affiche que les clients que le modèle prédit souscripteurs (`predict`), classés par rang de probabilité.\n"
         "- Les hypothèses économiques de la barre latérale sont des exemples.")
