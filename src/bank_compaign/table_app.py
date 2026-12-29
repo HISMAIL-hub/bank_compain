@@ -104,8 +104,8 @@ with st.sidebar:
     gain_deposit = st.number_input("Gain par dépôt souscrit (€)", 0.0, 100000.0, 100.0, step=10.0)
 
 st.title("📞 Ciblage de la campagne de dépôt à terme")
-st.caption("Les clients sont classés par probabilité de souscription. Le classement est plus fiable "
-           "que le pourcentage affiché, dont la calibration n'est pas vérifiée.")
+st.caption("Les clients sont classés par probabilité de souscription. Parmi les clients du budget d'appels, "
+           "on garde ceux que le modèle prédit souscripteurs.")
 
 tab_file, tab_one, tab_model = st.tabs(["Fichier clients", "Client unique", "À propos du modèle"])
 
@@ -130,30 +130,30 @@ with tab_file:
         out.insert(0, "rang", np.arange(1, len(out) + 1))
 
         k = int(min(budget, len(out)))
-        cum = out["probabilite"].cumsum()
-        exp_k = float(cum.iloc[k - 1])
-        random_k = float(out["probabilite"].mean() * k)
-        profit = cum * gain_deposit - out["rang"] * cost_call
+        cum_pred = out["souscrit"].cumsum()
+        n_sub_k = int(cum_pred.iloc[k - 1])
+        random_k = float(out["souscrit"].mean() * k)
+        profit = cum_pred * gain_deposit - out["rang"] * cost_call
         k_opt = int(profit.idxmax()) + 1
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Clients scorés", f"{len(out):,}".replace(",", " "))
-        m2.metric(f"Souscriptions attendues ({k} appels)", f"{exp_k:.0f}",
-                  f"{exp_k - random_k:+.0f} vs hasard")
-        m3.metric("Taux attendu parmi les appelés", f"{exp_k / k:.1%}")
+        m2.metric(f"Souscripteurs prédits ({k} appels)", f"{n_sub_k:,}".replace(",", " "),
+                  f"{n_sub_k - random_k:+.0f} vs hasard")
+        m3.metric("Taux parmi les appelés", f"{n_sub_k / k:.1%}")
         m4.metric("Gain net attendu", f"{profit.iloc[k - 1]:,.0f} €".replace(",", " "))
         st.info(f"Avec ces hypothèses économiques, le nombre d'appels qui maximise le gain net est "
-                f"d'environ **{k_opt}**. Ces estimations s'appuient sur les probabilités du modèle.")
+                f"d'environ **{k_opt}**. Ces estimations s'appuient sur les prédictions du modèle.")
 
         left, right = st.columns(2)
         curve = pd.DataFrame({
             "rang": out["rang"],
-            "Modèle": cum,
-            "Hasard": out["rang"] * out["probabilite"].mean(),
-        }).melt("rang", var_name="stratégie", value_name="souscriptions attendues")
+            "Modèle": cum_pred,
+            "Hasard": out["rang"] * out["souscrit"].mean(),
+        }).melt("rang", var_name="stratégie", value_name="souscripteurs prédits")
         chart = alt.Chart(curve).mark_line().encode(
             x=alt.X("rang:Q", title="Clients appelés"),
-            y=alt.Y("souscriptions attendues:Q", title="Souscriptions attendues"),
+            y=alt.Y("souscripteurs prédits:Q", title="Souscripteurs prédits"),
             color="stratégie:N")
         rule = alt.Chart(pd.DataFrame({"rang": [k]})).mark_rule(strokeDash=[4, 4]).encode(x="rang:Q")
         left.subheader("Gain cumulé")
@@ -165,15 +165,14 @@ with tab_file:
         right.subheader("Répartition des probabilités")
         right.altair_chart(hist, use_container_width=True)
 
-        shown = out[out["souscrit"]].drop(columns=["probabilite", "souscrit"]).reset_index(drop=True)
-        st.subheader(f"Clients qui vont souscrire ({len(shown)})")
+        top_k = out.head(k)
+        shown = top_k[top_k["souscrit"]].drop(columns=["probabilite", "souscrit"]).reset_index(drop=True)
+        st.subheader(f"Clients qui vont souscrire parmi les {k} appelés ({len(shown)})")
         job_sel = st.multiselect("Métiers", sorted(shown["job"].unique()) if len(shown) else [])
         view = shown[shown["job"].isin(job_sel)] if job_sel else shown
         st.dataframe(view, use_container_width=True, hide_index=True)
-        d1, d2 = st.columns(2)
-        d1.download_button("Télécharger les clients qui vont souscrire", to_excel(shown), "clients_souscripteurs.xlsx")
-        d2.download_button(f"Télécharger la liste d'appels ({min(k, len(shown))})",
-                           to_excel(shown.head(k)), "liste_appels.xlsx")
+        st.download_button(f"Télécharger les clients qui vont souscrire ({len(shown)})",
+                           to_excel(shown), "clients_souscripteurs.xlsx")
 
 # ---------- Onglet 2 : client unique ----------
 with tab_one:
@@ -240,7 +239,7 @@ with tab_model:
                        "à régénérer avec `modeling.ipynb`.")
     st.subheader("Limites")
     st.markdown(
-        "- Les probabilités ne sont pas vérifiées en calibration : le classement est plus fiable que le pourcentage.\n"
+        "- Les clients sont ordonnés par probabilité ; la prédiction oui/non est celle du modèle (`predict`) et n'est pas parfaite.\n"
         "- Le jeu d'entraînement contient environ 47 % de souscripteurs, bien plus qu'une campagne réelle.\n"
-        "- Le tableau n'affiche que les clients que le modèle prédit souscripteurs (`predict`), classés par rang de probabilité.\n"
+        "- Le tableau n'affiche que les clients prédits souscripteurs parmi les clients du budget d'appels.\n"
         "- Les hypothèses économiques de la barre latérale sont des exemples.")
