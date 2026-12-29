@@ -31,6 +31,12 @@ RANGES = {"age": (18, 100), "balance": (-10000, 200000),
           "pdays": (-1, 1000), "previous": (0, 100)}
 HEADERS = ["client_id"] + REQUIRED
 
+CLASSEMENTS = {
+    "Collecte attendue (10,5 % du solde)": "collecte_attendue",
+    "Collecte pondérée par la probabilité": "collecte_ponderee",
+    "Probabilité de souscription": "probabilite",
+}
+
 
 @st.cache_resource
 def load_bundle():
@@ -87,11 +93,11 @@ def to_excel(df):
     return buf.getvalue()
 
 
-def plan_campagne(scored, objectif, cout_appel, tri):
-    """Souscripteurs prédits, classés ; garde les premiers jusqu'à atteindre l'objectif net."""
+def plan_campagne(scored, objectif, cout_appel, cle):
+    """Souscripteurs prédits, classés selon `cle` ; garde les premiers jusqu'à atteindre l'objectif net."""
     cand = scored[scored["souscrit"]].copy()
     cand["collecte_attendue"] = TAUX_DAT * cand["balance"].clip(lower=0)
-    cle = "collecte_attendue" if tri == "collecte" else "probabilite"
+    cand["collecte_ponderee"] = cand["collecte_attendue"] * cand["probabilite"]
     cand = cand.sort_values(cle, ascending=False).reset_index(drop=True)
     cand["rang"] = np.arange(1, len(cand) + 1)
     cand["collecte_cumulee"] = cand["collecte_attendue"].cumsum()
@@ -114,7 +120,9 @@ with st.sidebar:
                                help="Argent déposé − coûts de campagne")
     cout_appel = st.number_input("Coût unitaire d'un appel (€)", 0.0, 1000.0, 5.0, step=0.5)
     st.caption(f"Taux de placement en DAT : {TAUX_DAT:.1%} du solde du client.")
-    par_proba = st.checkbox("Classer par probabilité (au lieu de la collecte attendue)")
+    classement = st.radio("Classement des clients à appeler", list(CLASSEMENTS))
+    st.caption("La collecte pondérée vaut 10,5 % du solde multiplié par la probabilité de souscription. "
+               "Elle ne sert qu'à ordonner les appels : l'objectif net reste calculé sur la collecte attendue.")
 
 st.title("📞 Objectif de collecte DAT")
 tab_file, tab_one = st.tabs(["Table de clients", "Client unique"])
@@ -142,7 +150,7 @@ with tab_file:
         st.download_button("Télécharger les souscripteurs estimés", to_excel(souscripteurs),
                            "souscripteurs_estimes.xlsx")
 
-        cand, k = plan_campagne(scored, objectif, cout_appel, "proba" if par_proba else "collecte")
+        cand, k = plan_campagne(scored, objectif, cout_appel, CLASSEMENTS[classement])
         st.subheader("2. Clients à appeler pour atteindre l'objectif")
         if cand.empty:
             st.warning("Aucun client n'est estimé souscripteur.")
@@ -161,6 +169,8 @@ with tab_file:
             m3.metric("Coût de campagne", f"{k_show * cout_appel:,.0f} €".replace(",", " "))
             m4.metric("Net (objectif : {:,.0f} €)".format(objectif).replace(",", " "),
                       f"{appeles['net_cumule'].iloc[-1]:,.0f} €".replace(",", " "))
+            st.caption(f"Collecte pondérée par la probabilité sur ces clients : "
+                       f"{appeles['collecte_ponderee'].sum():,.0f} €".replace(",", " "))
             a_appeler = appeles.drop(columns=["souscrit", "collecte_cumulee", "cout_cumule", "net_cumule"],
                                      errors="ignore")
             st.dataframe(a_appeler, use_container_width=True, hide_index=True)
