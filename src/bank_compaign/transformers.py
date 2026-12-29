@@ -28,8 +28,8 @@ class EducationImputer(BaseEstimator, TransformerMixin):
         return X
 
 NOMINAL = ["job", "marital", "contact", "poutcome"]
-DROP = ["poutcome_no_previous", "pdays", "contact_unknown",
-        "marital_single", "day", "month", "duration"]
+DROP = ["poutcome_no_previous", "contact_unknown", "marital_single",
+        "day", "month", "duration", "campaign"]
 
 def prepare(raw, feature_cols=None):
     df = raw.copy()
@@ -42,6 +42,7 @@ def prepare(raw, feature_cols=None):
     oh = pd.get_dummies(df[NOMINAL].astype(str), dtype=int)
     df = pd.concat([df.drop(columns=NOMINAL), oh], axis=1)
     df["balance"] = np.sign(df["balance"]) * np.log1p(df["balance"].abs())
+    df["pdays"] = df["pdays"].replace(-1, 999)
     df = df.drop(columns=[c for c in DROP if c in df.columns])
     if feature_cols is not None:
         df = df.reindex(columns=feature_cols, fill_value=0)

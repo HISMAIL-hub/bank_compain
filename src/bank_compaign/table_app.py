@@ -8,7 +8,7 @@ bundle = joblib.load("src/bank_compaign/model.joblib")
 model, cols = bundle["model"], bundle["cols"]
 
 REQUIRED = ["age", "job", "marital", "education", "default", "balance",
-            "housing", "loan", "contact", "campaign", "previous", "poutcome"]
+            "housing", "loan", "contact", "pdays", "previous", "poutcome"]
 VALID = {
     "job": ["admin.", "blue-collar", "entrepreneur", "housemaid", "management",
             "retired", "self-employed", "services", "student", "technician",
@@ -76,7 +76,7 @@ with tab_one:
         housing = c1.selectbox("Prêt immobilier", VALID["housing"], index=1)
         loan = c2.selectbox("Prêt personnel", VALID["loan"], index=1)
         contact = c1.selectbox("Contact", VALID["contact"])
-        campaign = c2.number_input("Contacts durant la campagne", 1, 60, 1)
+        pdays = c2.number_input("Jours depuis le dernier contact (-1 : jamais contacté)", -1, 1000, -1)
         previous = c1.number_input("Contacts précédents", 0, 100, 0)
         poutcome = c2.selectbox("Résultat campagne précédente", VALID["poutcome"])
         go = st.form_submit_button("Calculer")
@@ -86,7 +86,7 @@ with tab_one:
             "age": age, "job": job, "marital": marital,
             "education": None if education == "(inconnue)" else education,
             "default": default, "balance": balance, "housing": housing,
-            "loan": loan, "contact": contact, "campaign": campaign,
+            "loan": loan, "contact": contact, "pdays": pdays,
             "previous": previous, "poutcome": poutcome}])
         p = float(score(one)[0])
         st.metric("Probabilité de souscription", f"{p:.1%}")
