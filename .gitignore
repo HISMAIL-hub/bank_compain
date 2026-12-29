@@ -1,0 +1,16 @@
+# Environnement et caches
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# MLflow (local, régénérable)
+mlflow.db
+mlartifacts/
+mlruns/
+
+# Fichiers temporaires Excel/Office
+~$*
+
+# Secrets
+.env
