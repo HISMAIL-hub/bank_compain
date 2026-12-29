@@ -29,7 +29,7 @@ class EducationImputer(BaseEstimator, TransformerMixin):
 
 NOMINAL = ["job", "marital", "contact", "poutcome"]
 DROP = ["poutcome_no_previous", "pdays", "contact_unknown",
-        "marital_single", "day", "month"]
+        "marital_single", "day", "month", "duration"]
 
 def prepare(raw, feature_cols=None):
     df = raw.copy()

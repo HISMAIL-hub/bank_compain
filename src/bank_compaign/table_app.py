@@ -8,7 +8,7 @@ bundle = joblib.load("src/bank_compaign/model.joblib")
 model, cols = bundle["model"], bundle["cols"]
 
 REQUIRED = ["age", "job", "marital", "education", "default", "balance",
-            "housing", "loan", "contact", "duration", "campaign", "previous", "poutcome"]
+            "housing", "loan", "contact", "campaign", "previous", "poutcome"]
 VALID = {
     "job": ["admin.", "blue-collar", "entrepreneur", "housemaid", "management",
             "retired", "self-employed", "services", "student", "technician",
@@ -76,10 +76,9 @@ with tab_one:
         housing = c1.selectbox("Prêt immobilier", VALID["housing"], index=1)
         loan = c2.selectbox("Prêt personnel", VALID["loan"], index=1)
         contact = c1.selectbox("Contact", VALID["contact"])
-        duration = c2.number_input("Durée de l'appel (secondes)", 0, 5000, 180)
-        campaign = c1.number_input("Contacts durant la campagne", 1, 60, 1)
-        previous = c2.number_input("Contacts précédents", 0, 100, 0)
-        poutcome = c1.selectbox("Résultat campagne précédente", VALID["poutcome"])
+        campaign = c2.number_input("Contacts durant la campagne", 1, 60, 1)
+        previous = c1.number_input("Contacts précédents", 0, 100, 0)
+        poutcome = c2.selectbox("Résultat campagne précédente", VALID["poutcome"])
         go = st.form_submit_button("Calculer")
 
     if go:
@@ -87,8 +86,8 @@ with tab_one:
             "age": age, "job": job, "marital": marital,
             "education": None if education == "(inconnue)" else education,
             "default": default, "balance": balance, "housing": housing,
-            "loan": loan, "contact": contact, "duration": duration,
-            "campaign": campaign, "previous": previous, "poutcome": poutcome}])
+            "loan": loan, "contact": contact, "campaign": campaign,
+            "previous": previous, "poutcome": poutcome}])
         p = float(score(one)[0])
         st.metric("Probabilité de souscription", f"{p:.1%}")
         st.progress(min(max(p, 0.0), 1.0))
