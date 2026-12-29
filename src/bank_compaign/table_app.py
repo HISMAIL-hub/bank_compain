@@ -101,7 +101,6 @@ with st.sidebar:
     st.subheader("Hypothèses économiques")
     st.caption("Valeurs d'exemple à remplacer par les vraies données de la banque.")
     cost_call = st.number_input("Coût d'un appel (€)", 0.0, 1000.0, 5.0, step=0.5)
-    gain_deposit = st.number_input("Gain par dépôt souscrit (€)", 0.0, 100000.0, 100.0, step=10.0)
     st.subheader("Segments")
     high = st.slider("Seuil « Prioritaire »", 0.0, 1.0, 0.70, 0.05)
     low = st.slider("Seuil « À considérer »", 0.0, 1.0, 0.40, 0.05)
@@ -118,6 +117,15 @@ with tab_file:
     c_a.download_button("Télécharger le modèle Excel", make_template(), "modele_clients.xlsx")
     file = c_b.file_uploader("Charger le fichier rempli", type="xlsx")
 
+    o1, o2, o3 = st.columns(3)
+    objective = o1.number_input(
+        "Objectif de collecte nette (€)", 0.0, 1e9, 50000.0, step=1000.0,
+        help="Collecte attendue moins coût de campagne, à atteindre.")
+    placement_rate = o2.number_input(
+        "Part du solde placée en DAT (%)", 0.0, 100.0, 10.5, step=0.5) / 100
+    rank_by = o3.radio("Classer les clients par",
+                       ["Probabilité", "Collecte attendue"], horizontal=True)
+
     if file:
         raw = pd.read_excel(file)
         errors = validate(raw)
@@ -128,7 +136,10 @@ with tab_file:
 
         out = raw.copy()
         out["probabilite"] = score(out, model, cols)
-        out = out.sort_values("probabilite", ascending=False).reset_index(drop=True)
+        out["collecte_si_souscrit"] = placement_rate * out["balance"].clip(lower=0)
+        out["collecte_attendue"] = out["probabilite"] * out["collecte_si_souscrit"]
+        sort_col = "probabilite" if rank_by == "Probabilité" else "collecte_attendue"
+        out = out.sort_values(sort_col, ascending=False).reset_index(drop=True)
         out.insert(0, "rang", np.arange(1, len(out) + 1))
         out["segment"] = out["probabilite"].apply(lambda p: segment(p, high, low))
 
@@ -137,17 +148,38 @@ with tab_file:
         cum = out["probabilite"].cumsum()
         exp_k = float(cum.iloc[k - 1])
         random_k = float(out["probabilite"].mean() * k)
-        profit = cum * gain_deposit - out["rang"] * cost_call
-        k_opt = int(profit.idxmax()) + 1
 
-        m1, m2, m3, m4 = st.columns(4)
+        collect_k = float(out["collecte_attendue"].cumsum().iloc[k - 1])
+        cost_k = k * cost_call
+        profit = out["collecte_attendue"].cumsum() - out["rang"] * cost_call
+        profit_k = float(profit.iloc[k - 1])
+        k_opt = int(profit.idxmax()) + 1
+        reached = profit[profit >= objective]
+        k_reach = int(reached.index[0]) + 1 if len(reached) else None
+
+        fmt = lambda x: f"{x:,.0f} €".replace(",", " ")
+        m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("Clients scorés", f"{len(out):,}".replace(",", " "))
         m2.metric(f"Souscriptions attendues ({k} appels)", f"{exp_k:.0f}",
                   f"{exp_k - random_k:+.0f} vs hasard")
-        m3.metric("Taux attendu parmi les appelés", f"{exp_k / k:.1%}")
-        m4.metric("Gain net attendu", f"{profit.iloc[k - 1]:,.0f} €".replace(",", " "))
-        st.info(f"Avec ces hypothèses économiques, le nombre d'appels qui maximise le gain net est "
-                f"d'environ **{k_opt}**. Ces estimations s'appuient sur les probabilités du modèle.")
+        m3.metric("Collecte attendue", fmt(collect_k))
+        m4.metric("Coût de campagne", fmt(cost_k))
+        m5.metric("Profit attendu", fmt(profit_k),
+                  f"{profit_k - objective:+,.0f} € vs objectif".replace(",", " "))
+
+        if objective > 0:
+            st.progress(min(max(profit_k / objective, 0.0), 1.0))
+        if profit_k >= objective:
+            st.success(f"Objectif atteint : profit attendu {fmt(profit_k)} "
+                       f"pour un objectif de {fmt(objective)}.")
+        elif k_reach is not None:
+            st.warning(f"Objectif non atteint avec {k} appels (manque {fmt(objective - profit_k)}). "
+                       f"Il serait atteint à partir de {k_reach} appels.")
+        else:
+            st.error(f"Objectif inatteignable avec ce fichier : le profit maximal est "
+                     f"{fmt(profit.max())}, obtenu avec {k_opt} appels.")
+        st.info(f"Le nombre d'appels qui maximise le profit est d'environ **{k_opt}**. "
+                "Ces estimations s'appuient sur les probabilités du modèle.")
 
         left, right = st.columns(2)
         curve = pd.DataFrame({
@@ -254,4 +286,5 @@ with tab_model:
     st.markdown(
         "- Les probabilités ne sont pas vérifiées en calibration : le classement est plus fiable que le pourcentage.\n"
         "- Le jeu d'entraînement contient environ 47 % de souscripteurs, bien plus qu'une campagne réelle.\n"
-        "- Les hypothèses économiques de la barre latérale sont des exemples.")
+        "- La collecte attendue = probabilité × part du solde placée en DAT × solde (solde négatif compté à 0).\n"
+        "- Les hypothèses économiques et l'objectif sont des exemples.")
